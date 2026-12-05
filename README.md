@@ -16,7 +16,11 @@ The collector:
   and closed-company lists published by DSE;
 - waits for the open, then asks `api/live/depth?code=...` for one code at a time, **at most one request every
   2 seconds**, until the close (hours from DSE's own session data);
-- backs off 2 s doubling to 60 s on 429/403/5xx/timeouts, and stops for the day if a request still fails.
+- backs off 2 s doubling to 60 s on 429/403/5xx/timeouts, and stops for the day if a request still fails;
+- skips for the day a code answering 404, or 400 three times (DSE rejects it, e.g. AL-HAJTEX), and lists it in the
+  manifest under "skipped"; day-end answering 400/404 -> the universe is every EQ code in prices;
+- exits (no collection) when GitHub starts it more than 5 h before the open, and ends cleanly (state time-limit,
+  rows kept) 330 min after its start, before the 340-min Collect step would kill it; a pending backup continues.
 
 Stored per snapshot: session date, fetch time (UTC), DSE's `asOf`, session phase, trading code, side, level,
 price, quantity, orders. A book with no orders at all is one row with side `none`.

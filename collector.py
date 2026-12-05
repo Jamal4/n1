@@ -19,7 +19,9 @@ quantity, orders. A book with no levels at all is one row with side "none" and l
 not lost. priceStats and minute bars are NOT stored.
 
 Failures: 429/403/5xx/timeouts/bad JSON back off 2 s doubling to 60 s; a request that still fails stops the day
-(exit 1, the reason in the manifest). A code DSE answers 404 for is skipped for the rest of the day. No browser
+(exit 1, the reason in the manifest). A code DSE answers 404 for is skipped for the rest of the day; so is a code
+that still answers 400 after 3 tries (DSE rejects that request; waiting does not help) - logged, listed in the
+manifest under "skipped". Day-end answering 400/404 -> the universe falls back to every EQ code in prices. No browser
 impersonation, no TLS tricks, no tight retry loops.
 
 Standard library only (Python 3.9+). Usage:
@@ -46,7 +48,7 @@ import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 
-VERSION = "depth01_collector_v1"
+VERSION = "depth01_collector_v2"
 DHAKA = timezone(timedelta(hours=6))
 WWW = "https://www.dse.com.bd"
 DEPTH_HOST = "https://dse.com.bd"            # the host api/live/depth was measured on (2026-11-09)
@@ -59,8 +61,14 @@ HOLIDAYS_PATH = "/holidays"
 
 MIN_GAP_S = 2.0                              # one request every 2 s, one at a time
 BACKOFF_S = (2, 4, 8, 16, 32, 60)            # 2 s doubling to 60 s; still failing after these -> stop the day
+BAD_REQUEST_TRIES = 3                        # HTTP 400 this many times for one request -> Rejected (skip, no stop)
 TIMEOUT_S = 20
 NEVER_OPEN_GRACE_S = 30 * 60                 # DSE never reports the session open this long after the open -> stop
+RUN_LIMIT_S = 330 * 60                       # end cleanly (exit 0, state time-limit) before the 340-min Collect step
+                                             # kills the job; a pending backup run collects the rest of the day
+EARLY_LIMIT_S = 300 * 60                     # GitHub started a run this long before the open (12-01 20:52 UTC):
+                                             # it would hit the run limit before the open -> exit, a later slot runs
+SESSION_PROBE_CODES = 5                      # the session-hours read tries at most this many EQ codes (404/400 -> next)
 CLOSED_CONFIRM_S = 120                       # isOpen False must hold this long after the open was seen -> stop
 CSV_COLS = ["session_date", "fetch_utc", "as_of", "phase", "trading_code", "side", "level", "price", "quantity",
             "orders"]
@@ -73,6 +81,10 @@ class StopDay(RuntimeError):
 
 class NotFound(RuntimeError):
     """HTTP 404 for one request (a code DSE does not know today)."""
+
+
+class Rejected(NotFound):
+    """HTTP 400 kept for BAD_REQUEST_TRIES tries (DSE rejects this request, e.g. AL-HAJTEX): skip it like a 404."""
 
 
 def user_agent() -> str:
@@ -112,7 +124,7 @@ class Http:
 
     def get(self, url: str, accept: str = "application/json", parse=None):
         headers = {"User-Agent": user_agent(), "Accept": accept}
-        wait = 0.0
+        wait, bad_requests = 0.0, 0
         for attempt in range(len(BACKOFF_S) + 1):
             self._wait_gap(wait)
             self.last = self.clock()
@@ -121,6 +133,11 @@ class Http:
                 status, body = self.fetch(url, headers, TIMEOUT_S)
                 if status == 404:
                     raise NotFound(url)
+                if status == 400:
+                    bad_requests += 1
+                    if bad_requests >= BAD_REQUEST_TRIES:
+                        self.failures += 1
+                        raise Rejected(f"{url}: HTTP 400 {bad_requests} times")
                 if status != 200:
                     raise OSError(f"HTTP {status}")
                 return parse(body) if parse else body
@@ -313,7 +330,13 @@ def build_universe(prices, day_end_fetch, going_concern: set, closed: set, after
     traded = traded_codes(rows, eq_only=True)
     source = "prices"
     if after_open or not traded:      # prices already show today (late start) or were reset -> previous session
-        de_rows = rows_as_dicts(day_end_fetch())
+        try:
+            de_rows = rows_as_dicts(day_end_fetch())
+        except NotFound as e:         # day-end answers 404 / keeps 400: every EQ code (a wider universe, no stop)
+            uni = sorted(eq - going_concern - closed)
+            if not uni:
+                raise StopDay("universe is empty after the going-concern / closed filters") from e
+            return uni, f"prices-all-eq ({type(e).__name__} on day-end)"
         traded = traded_codes(de_rows, eq_only=False) & eq
         source = "day-end"
         if not traded:
@@ -376,6 +399,7 @@ class Collector:
         self.out, self.http, self.sleep, self.log = out_dir, http, sleep, log
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.status = {}
+        self.deadline = None
 
     def dhaka(self) -> datetime:
         return self.now().astimezone(DHAKA)
@@ -415,6 +439,7 @@ class Collector:
 
     def run(self, codes=None) -> int:
         start = self.dhaka()
+        self.deadline = start + timedelta(seconds=RUN_LIMIT_S)
         day = start.date().isoformat()
         self._write_status(version=VERSION, day=day, started_utc=self.now().astimezone(timezone.utc).isoformat(),
                            state="running", test=bool(codes), stop_reason="", passes=0, rows=0)
@@ -450,7 +475,7 @@ class Collector:
             self.log(f"WARNING holidays page not parsed ({e}); relying on the session JSON")
         prices = self.http.json(WWW + PRICES_PATH)
         session = None
-        for code in sorted(eq_codes(rows_as_dicts(prices))):   # DSE's session block, from the first EQ code answered
+        for code in sorted(eq_codes(rows_as_dicts(prices)))[:SESSION_PROBE_CODES]:   # session block: first answer
             try:
                 ans = self.http.json(DEPTH_HOST + DEPTH_PATH.format(code=code))
                 session = ans.get("session") if isinstance(ans, dict) else None
@@ -459,7 +484,7 @@ class Collector:
             except NotFound:
                 continue
         if session is None:
-            raise StopDay("api/live/depth answered 404 for every EQ code")
+            raise StopDay(f"api/live/depth answered 404/400 for the first {SESSION_PROBE_CODES} EQ codes")
         if session.get("tradingDay") is False:
             return self._exit("DSE session JSON: not a trading day")
         op, cl = session_hours(session)             # hours only from DSE, never built in
@@ -469,6 +494,9 @@ class Collector:
         self._write_status(open=f"{op[0]:02d}:{op[1]:02d}", close=f"{cl[0]:02d}:{cl[1]:02d}")
         if now >= close_at:
             return self._exit(f"after DSE's close ({cl[0]:02d}:{cl[1]:02d})")
+        if (open_at - now).total_seconds() > EARLY_LIMIT_S:
+            return self._exit(f"started {(open_at - now).total_seconds() / 3600:.1f} h before DSE's open "
+                              f"({op[0]:02d}:{op[1]:02d}); a later run collects")
         going = codes_from_list_page(self.http.text(WWW + GOING_CONCERN_PATH), "going-concern")
         closed = codes_from_list_page(self.http.text(WWW + CLOSED_PATH), "companies/closed")
         uni, source = build_universe(prices, lambda: self.http.json(WWW + DAY_END_PATH), going, closed,
@@ -482,7 +510,7 @@ class Collector:
     def _collect(self, codes, day, test, close_at, open_at) -> int:
         path = self._csv_path(day, test)
         new = not os.path.exists(path)
-        skip, seen_open, total, closed_since = set(), False, 0, None
+        skip, seen_open, total, closed_since = {}, False, 0, None
         self.last_session = {}
         with open(path, "a", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
@@ -496,11 +524,17 @@ class Collector:
                         continue
                     if close_at is not None and self.dhaka() >= close_at:
                         return self._done("closing time", passes - 1, total)   # full passes
+                    if self.deadline is not None and self.dhaka() >= self.deadline:
+                        why = f"run time limit ({RUN_LIMIT_S // 60} min) before the close; a backup run continues"
+                        self.log(f"stopped: {why}; {passes - 1} full pass(es), {total} rows")
+                        self._write_status(state="time-limit", stop_reason=why, passes=passes - 1, rows=total)
+                        return 0
                     try:
                         total += self.snapshot(code, w, day)
-                    except NotFound:
-                        skip.add(code)
-                        self.log(f"  {code}: 404, skipped for the day")
+                    except NotFound as e:
+                        skip[code] = "400" if isinstance(e, Rejected) else "404"
+                        self.log(f"  {code}: HTTP {skip[code]}, skipped for the day")
+                        self._write_status(skipped=skip)
                         continue
                     f.flush()
                     is_open = self.last_session.get("isOpen")
@@ -515,7 +549,7 @@ class Collector:
                         return self._done("DSE never reported the session open", passes, total)
                 self._write_status(passes=passes, rows=total)
                 if test or len(skip) == len(codes):
-                    return self._done("test pass done" if test else "every code 404", passes, total)
+                    return self._done("test pass done" if test else "every code 404/400", passes, total)
 
     def _done(self, why, passes, total) -> int:
         self.log(f"done: {why}; {passes} pass(es), {total} rows")
@@ -568,7 +602,7 @@ def finalize(out_dir: str) -> str:
                 "complete": st.get("state") == "done", "dropped_lines": dropped,
                 **{k: st.get(k) for k in ("version", "state", "stop_reason", "test", "universe_size",
                                           "universe_source", "passes", "requests", "failures", "mismatched",
-                                          "bad_levels", "open", "close", "started_utc", "ended_utc")}}
+                                          "bad_levels", "open", "close", "started_utc", "ended_utc", "skipped")}}
     with open(os.path.join(dest_dir, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=1)
     return name
