@@ -1,0 +1,73 @@
+name: n1screen
+
+# The N1 screen, Sun-Thu. GitHub can start a schedule hours late or drop it, so starts begin at 05:17 Dhaka and repeat
+# to 14:47; "wait" reads DSE's holidays and hours, sleeps to 10 minutes before the open and "collect" follows at once.
+# The owner's order bot also starts this workflow when its timer fires. No session today: nothing is collected.
+on:
+  schedule:
+    - cron: "17,47 23 * * 0-3,6"
+    - cron: "7,27,47 0-8 * * 0-4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: n1screen
+  cancel-in-progress: false
+
+jobs:
+  wait:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    outputs:
+      go: ${{ steps.wait.outputs.go }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for the session
+        id: wait
+        run: python3 -u n1screen.py wait
+
+  collect:
+    needs: wait
+    if: ${{ needs.wait.outputs.go == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Earlier picks (names that may be held)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p picks
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '[.artifacts[] | select((.name | startswith("n1picks-")) and (.expired | not))] | sort_by(.created_at) | reverse | .[:10][].id'); do
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > p.zip && unzip -o -q p.zip -d "picks/$id"
+          done
+
+      - name: Collect
+        timeout-minutes: 340
+        run: python3 -u n1screen.py run --out out
+
+      - name: Finalize (also after a failure)
+        id: fin
+        if: ${{ always() }}
+        run: python3 n1screen.py finalize --out out
+
+      - name: Upload the day
+        if: ${{ always() && steps.fin.outputs.name != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.fin.outputs.name }}
+          path: out/${{ steps.fin.outputs.name }}/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload the picks
+        if: ${{ always() && steps.fin.outputs.name != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: n1picks-${{ steps.fin.outputs.day }}
+          path: out/picks/
+          retention-days: 90

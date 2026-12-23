@@ -25,6 +25,11 @@ The collector:
 Stored per snapshot: session date, fetch time (UTC), DSE's `asOf`, session phase, trading code, side, level,
 price, quantity, orders. A book with no orders at all is one row with side `none`.
 
+## n1screen
+`n1screen.yml` runs `n1screen.py` on the same days: the DSE price list each minute and the books of the gainers, one
+request per 2 s. Artifacts `n1screen-YYYY-MM-DD` (kept until the owner's daily run imports them) and `n1picks-...`
+(the day's signal names, read by the next runs).
+
 ## Output
 One artifact per day, `depth01-YYYY-MM-DD`: `depth01-YYYY-MM-DD.csv.gz` plus `manifest.json` (row count,
 sha256, whether the day finished, why it stopped). Kept 90 days; the owner's machine downloads, verifies and then
