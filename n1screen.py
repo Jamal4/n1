@@ -263,6 +263,8 @@ class Screen:
             if day.weekday() not in C.WEEKEND and day not in closed:
                 break
             day += timedelta(days=1)
+        else:
+            raise C.StopDay("no trading day in the next 30 (holidays page)")
         nxt = {"date": day.isoformat(), "open": "%02d:%02d" % op, "close": "%02d:%02d" % cl}
         with open(path, "w", encoding="utf-8") as f:
             f.write(json.dumps(nxt) + "\n")
