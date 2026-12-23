@@ -26,6 +26,9 @@ Stored per snapshot: session date, fetch time (UTC), DSE's `asOf`, session phase
 price, quantity, orders. A book with no orders at all is one row with side `none`.
 
 ## n1screen
+Each run first writes `next_session.json` (next trading date and hours, from DSE) and commits it; two evening runs
+refresh it daily. A run before the preset date exits; on the date DSE is checked again before collecting.
+
 `n1screen.yml` runs `n1screen.py` on the same days: the DSE price list each minute and the books of the gainers, one
 request per 2 s. Artifacts `n1screen-YYYY-MM-DD` (kept until the owner's daily run imports them) and `n1picks-...`
 (the day's signal names, read by the next runs).

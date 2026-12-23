@@ -26,6 +26,7 @@ GAP_S = 2.0                          # one request every 2 s, the rate depth01 r
 WAKE_S = 10 * 60                     # the collect job starts this long before the open
 MAX_WAIT_S = 340 * 60                # longest wait inside the wait job (below its timeout)
 FAILS_STOP = 3                       # requests in a row that failed after the whole back-off: stop (a backup continues)
+NEXT_FILE = "next_session.json"   # the preset {date, open, close} of the next session, committed by the workflow
 SCREEN_EVERY = 5                     # minutes between the tables in the log
 POLL_COLS = ["ts", "code", "last", "prev_close", "turnover", "bid", "bid_qty", "offer", "offer_qty", "as_of", "category"]
 READ_COLS = ["ts", "to_end", "complete", "open"]
@@ -233,11 +234,54 @@ class Screen:
             return self._exit("started too long before the open; a later run collects")
         return open_at, end
 
-    def wait(self) -> bool:
+    def plan(self, path: str = NEXT_FILE) -> dict:
+        """Preset the next session: today while it can still be recorded, else the next day that is not a weekend or a
+        DSE holiday. Hours are DSE's current ones; the day's own are read again when a run fires."""
+        now = self.dhaka()
+        prices = self.http.json(C.WWW + C.PRICES_PATH)
+        session = None
+        for code in sorted(C.eq_codes(C.rows_as_dicts(prices)))[:C.SESSION_PROBE_CODES]:
+            try:
+                session = self.http.json(C.DEPTH_HOST + C.DEPTH_PATH.format(code=code)).get("session") or {}
+                break
+            except C.NotFound:
+                continue
+        if session is None:
+            raise C.StopDay("no session block from api/live/depth")
+        op, cl = C.session_hours(session)
+        page = self.http.text(C.WWW + C.HOLIDAYS_PATH)
+        day = now.date()
+        over = now >= now.replace(hour=cl[0], minute=cl[1], second=0, microsecond=0) + timedelta(seconds=POST_S)
+        if over or session.get("tradingDay") is False:
+            day += timedelta(days=1)
+        for _ in range(30):
+            try:
+                closed = C.holidays_from_page(page, day.year)
+            except ValueError as e:
+                self.log(f"WARNING holidays page not parsed ({e})")
+                closed = set()
+            if day.weekday() not in C.WEEKEND and day not in closed:
+                break
+            day += timedelta(days=1)
+        nxt = {"date": day.isoformat(), "open": "%02d:%02d" % op, "close": "%02d:%02d" % cl}
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(nxt) + "\n")
+        self.log(f"next session preset: {nxt['date']} {nxt['open']}-{nxt['close']} Dhaka")
+        return nxt
+
+    def wait(self, path: str = NEXT_FILE) -> bool:
         """Sleep to WAKE_S before today's open: GitHub starts schedules late, so the runs start hours early and wait
         here. False: no session today (holiday, over) or the open is further than one job can wait."""
         start = self.dhaka()
         self.day = start.date().isoformat()
+        try:
+            with open(path, encoding="utf-8") as f:
+                preset = str(json.load(f)["date"])
+        except (OSError, ValueError, KeyError, TypeError):
+            preset = ""
+        if preset > self.day:                    # a missing or old preset never skips: DSE is asked below
+            self.log(f"not due: next session preset {preset}")
+            return False
         try:
             got = self.hours(start)
         except Exception as e:  # noqa: BLE001 - let the collect job try: it has its own back-off
@@ -324,7 +368,7 @@ def finalize(out_dir: str) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=("wait", "run", "finalize"), nargs="?", default="run")
+    ap.add_argument("cmd", choices=("plan", "wait", "run", "finalize"), nargs="?", default="run")
     ap.add_argument("--out", default="out")
     a = ap.parse_args(argv)
     if a.cmd == "finalize":
@@ -336,6 +380,9 @@ def main(argv=None) -> int:
                 f.write(f"name={name}\nday={name[9:]}\n")
         return 0
     C.MIN_GAP_S = GAP_S
+    if a.cmd == "plan":
+        Screen(a.out, C.Http()).plan()
+        return 0
     if a.cmd == "wait":
         go = "true" if Screen(a.out, C.Http()).wait() else "false"
         print(f"go={go}")

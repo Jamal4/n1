@@ -2,11 +2,14 @@ name: n1screen
 
 # The N1 screen, Sun-Thu. GitHub can start a schedule hours late or drop it, so starts begin at 05:17 Dhaka and repeat
 # to 14:47; "wait" reads DSE's holidays and hours, sleeps to 10 minutes before the open and "collect" follows at once.
-# The owner's order bot also starts this workflow when its timer fires. No session today: nothing is collected.
+# The owner's order bot also starts this workflow when its timer fires. Every run first presets the next session's date
+# and hours in next_session.json (also two evening runs daily); a run collects only on that date, after DSE confirms
+# a trading day. No session today: nothing is collected.
 on:
   schedule:
     - cron: "17,47 23 * * 0-3,6"
     - cron: "7,27,47 0-8 * * 0-4"
+    - cron: "23 10,14 * * *"
   workflow_dispatch:
 
 permissions:
@@ -21,10 +24,21 @@ jobs:
   wait:
     runs-on: ubuntu-latest
     timeout-minutes: 355
+    permissions:
+      contents: write
     outputs:
       go: ${{ steps.wait.outputs.go }}
     steps:
       - uses: actions/checkout@v4
+      - name: Preset the next session (date and hours, from DSE)
+        continue-on-error: true
+        run: |
+          python3 -u n1screen.py plan
+          git add next_session.json
+          git diff --cached --quiet && exit 0
+          git -c user.name=n1screen -c user.email=actions@github.com commit -qm "next session preset"
+          git pull -q --rebase && git push -q
+
       - name: Wait for the session
         id: wait
         run: python3 -u n1screen.py wait
