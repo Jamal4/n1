@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 import collector as C
 
-SIGNAL_RET, MIN_VALUE, TOP_N, KEEP_RET = 0.08, 5_000_000.0, 5, 0.05
+SIGNAL_RET, MIN_VALUE, KEEP_RET = 0.08, 5_000_000.0, 0.05
 POST_S = 15 * 60
 GAP_S = 2.0                          # one request every 2 s, the rate depth01 ran at
 WAKE_S = 10 * 60                     # the collect job starts this long before the open
@@ -103,15 +103,16 @@ class Screen:
         self.fails = 0
         return got
 
-    def book(self, code: str, end: datetime) -> None:
+    def book(self, code: str, end: datetime) -> bool:
+        """One book into depth_<day>.csv; True when it was read."""
         url = C.DEPTH_HOST + C.DEPTH_PATH.format(code=urllib.parse.quote(code, safe=""))
         try:
             data = self._try(lambda: self.http.json(url))
         except C.NotFound:
             self.skip.add(code)
-            return
+            return False
         if not isinstance(data, dict) or str(data.get("code", code)).upper() != code:
-            return
+            return False
         stamp = self.now().astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         as_of = str(data.get("asOf") or "")
         when = as_of_time(as_of)
@@ -127,6 +128,7 @@ class Screen:
         self._append("depth", DEPTH_COLS, rows or [{"fetch_utc": stamp, "as_of": as_of, "code": code,
                                                     "side": "none", "level": 0, "past_end": past}])
         self.books[code] = best
+        return True
 
     def minute(self, open_at: datetime, end: datetime) -> bool:
         """One price list and the books it names; True when a price list was read."""
@@ -141,7 +143,7 @@ class Screen:
             self.log(f"{start:%H:%M} price list not usable (date {listed})")
             return False
         sig = signals(quotes)
-        self.picks |= set(sig[:TOP_N])
+        self.picks |= set(sig)                   # all: the paper buy may go down the list
         first = [c for c in dict.fromkeys(sig + sorted(self.held | self.picks)) if c not in self.skip]
         rest = sorted((c for c, q in quotes.items() if ret(q) >= KEEP_RET - 1e-12 and c not in first
                        and c not in self.skip), key=lambda c: (c in self.books, self.books.get(c, {}).get("at", start)))
@@ -149,8 +151,8 @@ class Screen:
         for i, code in enumerate(first + rest):
             if i >= len(first) and (self.dhaka() - start).total_seconds() >= 60 - C.MIN_GAP_S:
                 break
-            self.book(code, end)
-            done.append(code)
+            if self.book(code, end):
+                done.append(code)
         ts = start.strftime("%Y-%m-%d %H:%M:%S")
         rows = []
         for c in first + rest:
@@ -160,7 +162,7 @@ class Screen:
                 rows.append({"ts": ts, "code": c, **(q or {}), **{k: fresh.get(k, "") for k in POLL_COLS[5:10]}})
         self._append("polls", POLL_COLS, rows)
         self._append("reads", READ_COLS, [{"ts": ts, "to_end": round((end - start).total_seconds() / 60, 6),
-                                           "complete": int(all(c in done for c in first)),
+                                           "complete": int(all(c in done or c in self.skip for c in first)),
                                            "open": f"{open_at:%H:%M}"}])
         self.table(start, rows, sig)
         return True
@@ -274,6 +276,19 @@ class Screen:
                 self.sleep(left)
 
 
+def picks_of(polls: list) -> list:
+    """The signal names in polls files (a killed job left no status.json)."""
+    out = set()
+    for path in polls:
+        with open(path, newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                last, prev = C._num(r.get("last")), C._num(r.get("prev_close"))
+                if last > 0 and prev > 0 and signals({r["code"]: {"last": last, "prev_close": prev,
+                                                                  "turnover": C._num(r.get("turnover"))}}):
+                    out.add(r["code"])
+    return sorted(out)
+
+
 def finalize(out_dir: str) -> str:
     """Manifest with the sha256 of every file, in out/<name>/; picks in out/picks/. -> the artifact name or ''."""
     try:
@@ -283,7 +298,7 @@ def finalize(out_dir: str) -> str:
         files = sorted(glob.glob(os.path.join(out_dir, "polls_*.csv")))
         if not files:
             return ""
-        st = {"day": files[-1][-14:-4], "state": "killed", "picks": []}
+        st = {"day": files[-1][-14:-4], "state": "killed", "picks": picks_of(files[-1:])}
     found = glob.glob(os.path.join(out_dir, f"*_{st['day']}.csv"))
     if not found:
         return ""
