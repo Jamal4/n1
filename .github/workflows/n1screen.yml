@@ -1,6 +1,6 @@
 name: n1screen
 
-# The N1 screen, Sun-Thu. GitHub can start a schedule hours late or drop it, so starts begin at 05:17 Dhaka and repeat
+# The DSE record, Sun-Thu. GitHub can start a schedule hours late or drop it, so starts begin at 05:17 Dhaka and repeat
 # to 14:47; "wait" reads DSE's holidays and hours, sleeps to 10 minutes before the open and "collect" follows at once.
 # The owner's order bot also starts this workflow when its timer fires. Every run first presets the next session's date
 # and hours in next_session.json (also two evening runs daily); a run collects only on that date, after DSE confirms
@@ -51,14 +51,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Earlier picks (names that may be held)
+      - name: Earlier sessions' last leaders
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p picks
-          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '[.artifacts[] | select((.name | startswith("n1picks-")) and (.expired | not))] | sort_by(.created_at) | reverse | .[:10][].id'); do
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > p.zip && unzip -o -q p.zip -d "picks/$id"
-          done
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '[.artifacts[] | select((.name | startswith("n1picks-")) and (.expired | not))] | group_by(.name) | sort_by(.[0].name) | reverse | .[:2][][] | "\(.name) \(.id)"' > list.txt
+          while read -r name id; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > p.zip && unzip -o -q p.zip -d "picks/${name#n1picks-}/$id"
+          done < list.txt
 
       - name: Collect
         timeout-minutes: 340

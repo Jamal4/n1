@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""N1 screen - the DSE record behind the N1 paper book, one GitHub Actions job a session (replaces DEPTH01).
+"""The DSE record, one GitHub Actions job a session (replaces DEPTH01).
 
 Same session gate, politeness (one request per 2 s) and back-off as collector.py. Each minute: the DSE price list, then
-the order books of the signal names (>= +8%, turnover >= Tk 5m), of the earlier sessions' signal names (they may be
-held) and of the other gainers (>= +5%). After the end it reads on until DSE's book time (asOf) reaches the end, at
+the order books: in the first EARLY_MIN minutes the previous session's saved names (at most HELD_CAP) first, afterwards
+the list's leaders (by change and by turnover); then the saved names, the other gainers and earlier leaders, oldest book
+first. Saved: every leader of the session's last SAVE_MIN minutes. After the end it reads on until DSE's book time (asOf) reaches the end, at
 most POST_S. Files: polls_<day>.csv (a row per followed name per minute: price, turnover, best bid/offer),
 reads_<day>.csv (the minutes read), depth_<day>.csv (every level). The log shows the live gainer table."""
 from __future__ import annotations
@@ -12,15 +13,20 @@ import argparse
 import csv
 import glob
 import hashlib
+import io
 import json
 import os
+import re
 import sys
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 
 import collector as C
 
-SIGNAL_RET, MIN_VALUE, KEEP_RET = 0.08, 5_000_000.0, 0.05
+KEEP_RET = 0.05
+LEAD_RET, LEAD_VALUE = 10, 6      # leaders: by change, and by turnover among the gainers
+SAVE_MIN = 60                        # leaders of this many last minutes are saved for the next session
+EARLY_MIN, HELD_CAP = 30, 25         # after the open: this long, at most this many saved names are read first
 POST_S = 15 * 60
 GAP_S = 2.0                          # one request every 2 s, the rate depth01 ran at
 WAKE_S = 10 * 60                     # the collect job starts this long before the open
@@ -49,9 +55,12 @@ def ret(q: dict) -> float:
     return q["last"] / q["prev_close"] - 1.0
 
 
-def signals(quotes: dict) -> list:
-    ok = [c for c, q in quotes.items() if ret(q) >= SIGNAL_RET - 1e-12 and q["turnover"] >= MIN_VALUE]
-    return sorted(ok, key=lambda c: -quotes[c]["turnover"])
+def leaders(quotes: dict) -> list:
+    """The gainers read every minute: the largest changes, then the largest turnovers."""
+    up = [c for c, q in quotes.items() if ret(q) >= KEEP_RET - 1e-12]
+    by_ret = sorted(up, key=lambda c: (-ret(quotes[c]), c))[:LEAD_RET]
+    by_value = sorted(up, key=lambda c: (-quotes[c]["turnover"], c))[:LEAD_VALUE]
+    return list(dict.fromkeys(by_ret + by_value))
 
 
 def as_of_time(text: str):
@@ -61,23 +70,41 @@ def as_of_time(text: str):
         return None
 
 
-def earlier_picks(folder: str) -> set:
-    out = set()
-    for path in glob.glob(os.path.join(folder, "**", "picks.json"), recursive=True):
+def saved(reads: list) -> list:
+    """reads [(minutes to the end, leaders)], oldest first -> every leader of the last SAVE_MIN minutes of the session
+    (of the last read when the job stopped earlier), newest read first."""
+    if not reads:
+        return []
+    limit = max(0.0, reads[-1][0]) + SAVE_MIN
+    return list(dict.fromkeys(c for to_end, lead in reversed(reads) if to_end <= limit for c in lead))
+
+
+def earlier_picks(folder: str, today: str) -> tuple:
+    """(saved names of the newest session before today, names of all other sessions) from
+    folder/<date>/<artifact id>/picks.json. All runs of a session are merged, the newest run's names first."""
+    found = []
+    for path in glob.glob(os.path.join(folder, "*", "*", "picks.json")):
+        run_dir = os.path.dirname(path)
+        day, aid = os.path.basename(os.path.dirname(run_dir)), os.path.basename(run_dir)
+        if not (re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) and aid.isdigit()):
+            continue
         try:
             with open(path, encoding="utf-8") as f:
-                out |= set(json.load(f))
-        except (OSError, ValueError) as e:
+                found.append((day, int(aid), list(json.load(f))))
+        except (OSError, ValueError, TypeError) as e:
             print(f"WARNING {path}: {e}")
-    return out
+    previous = max((d for d, _, _ in found if d < today), default="")
+    held = dict.fromkeys(c for d, _, names in sorted(found, reverse=True) if d == previous for c in names)
+    return list(held), {c for d, _, names in found if d != previous for c in names}
 
 
 class Screen:
-    def __init__(self, out: str, http, now=None, sleep=None, log=print, held=frozenset()):
-        self.out, self.http, self.log, self.held = out, http, log, set(held)
+    def __init__(self, out: str, http, now=None, sleep=None, log=print, held=frozenset(), older=frozenset()):
+        self.out, self.http, self.log, self.held, self.older = out, http, log, list(dict.fromkeys(held)), set(older)
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.sleep = sleep or C.time.sleep
-        self.picks, self.skip, self.books, self.fails, self.day = set(), set(), {}, 0, ""
+        self.picks, self.skip, self.books, self.fails, self.day = set(), set(), {}, 0, ""   # picks: this read's leaders
+        self.seen = []                                   # (minutes to the end, leaders) of every read
         self.status = {"state": "running", "stop_reason": ""}
 
     def dhaka(self) -> datetime:
@@ -143,11 +170,15 @@ class Screen:
         if not quotes:
             self.log(f"{start:%H:%M} price list not usable (date {listed})")
             return False
-        sig = signals(quotes)
-        self.picks |= set(sig)                   # all: the paper buy may go down the list
-        first = [c for c in dict.fromkeys(sig + sorted(self.held | self.picks)) if c not in self.skip]
-        rest = sorted((c for c, q in quotes.items() if ret(q) >= KEEP_RET - 1e-12 and c not in first
-                       and c not in self.skip), key=lambda c: (c in self.books, self.books.get(c, {}).get("at", start)))
+        lead = leaders(quotes)
+        self.picks = set(lead)
+        to_end = round((end - start).total_seconds() / 60, 6)
+        self.seen.append((to_end, lead))
+        early = start < open_at + timedelta(minutes=EARLY_MIN) and self.held
+        first = [c for c in (self.held[:HELD_CAP] if early else lead) if c not in self.skip]
+        more = self.older | set(self.held) | {c for c, q in quotes.items() if ret(q) >= KEEP_RET - 1e-12}
+        rest = sorted((c for c in more if c not in first and c not in self.skip),
+                      key=lambda c: (c in self.books, self.books.get(c, {}).get("at", start), c))
         done = []
         for i, code in enumerate(first + rest):
             if i >= len(first) and (self.dhaka() - start).total_seconds() >= 60 - C.MIN_GAP_S:
@@ -162,23 +193,23 @@ class Screen:
             if q or fresh:                       # a held name without a trade today keeps its bid (the sell side)
                 rows.append({"ts": ts, "code": c, **(q or {}), **{k: fresh.get(k, "") for k in POLL_COLS[5:10]}})
         self._append("polls", POLL_COLS, rows)
-        self._append("reads", READ_COLS, [{"ts": ts, "to_end": round((end - start).total_seconds() / 60, 6),
+        self._append("reads", READ_COLS, [{"ts": ts, "to_end": to_end,
                                            "complete": int(all(c in done or c in self.skip for c in first)),
                                            "open": f"{open_at:%H:%M}"}])
-        self.table(start, rows, sig)
+        self.table(start, rows)
         return True
 
-    def table(self, t: datetime, rows: list, sig: list) -> None:
+    def table(self, t: datetime, rows: list) -> None:
         if t.minute % SCREEN_EVERY:
             return
-        self.log(f"--- {t:%H:%M} gainers (* signal) ---")
-        for r in sorted((r for r in rows if "last" in r), key=lambda r: (r["code"] not in sig, -ret(r)))[:15]:
-            self.log(f"{('*' if r['code'] in sig else ' ') + r['code']:<12}{r['last']:>9.1f}{ret(r) * 100:>+7.2f}%"
+        self.log(f"--- {t:%H:%M} gainers ---")
+        for r in sorted((r for r in rows if "last" in r), key=lambda r: -ret(r))[:15]:
+            self.log(f"{r['code']:<12}{r['last']:>9.1f}{ret(r) * 100:>+7.2f}%"
                      f"  bid {r['bid']} x {r['bid_qty']}  ask {r['offer']} x {r['offer_qty']}")
 
     def complete(self, end: datetime) -> bool:
         """Every followed book (any book when none is followed) is stamped at the end or later."""
-        need = (self.picks | self.held) - self.skip
+        need = self.picks - self.skip
         if not need:
             return any(b["when"] and b["when"] >= end for b in self.books.values())
         times = [self.books.get(c, {}).get("when") for c in need]
@@ -196,7 +227,7 @@ class Screen:
             return 1
         finally:
             with open(os.path.join(self.out, "status.json"), "w", encoding="utf-8") as f:
-                json.dump(dict(self.status, day=self.day, picks=sorted(self.picks)), f)
+                json.dump(dict(self.status, day=self.day, picks=saved(self.seen)), f)
 
     def _exit(self, why: str) -> int:
         self.log(f"no collection today: {why}")
@@ -322,17 +353,24 @@ class Screen:
                 self.sleep(left)
 
 
-def picks_of(polls: list) -> list:
-    """The signal names in polls files (a killed job left no status.json)."""
-    out = set()
-    for path in polls:
-        with open(path, newline="", encoding="utf-8") as f:
-            for r in csv.DictReader(f):
-                last, prev = C._num(r.get("last")), C._num(r.get("prev_close"))
-                if last > 0 and prev > 0 and signals({r["code"]: {"last": last, "prev_close": prev,
-                                                                  "turnover": C._num(r.get("turnover"))}}):
-                    out.add(r["code"])
-    return sorted(out)
+def _whole_rows(path: str) -> list:
+    """The CSV's newline-terminated rows (a killed write leaves a cut last line)."""
+    with open(path, newline="", encoding="utf-8") as f:
+        text = f.read()
+    return list(csv.DictReader(io.StringIO(text[:text.rfind("\n") + 1], newline="")))
+
+
+def picks_of(polls: str, reads: str) -> list:
+    """The saved names from a session's polls and reads files (a killed job left no status.json)."""
+    if not os.path.exists(reads):
+        return []
+    quotes = {}
+    for r in _whole_rows(polls):
+        last, prev = C._num(r.get("last")), C._num(r.get("prev_close"))
+        if last > 0 and prev > 0:
+            quotes.setdefault(r["ts"], {})[r["code"]] = {"last": last, "prev_close": prev,
+                                                        "turnover": C._num(r.get("turnover"))}
+    return saved([(C._num(r.get("to_end")), leaders(quotes.get(r["ts"], {}))) for r in _whole_rows(reads)])
 
 
 def finalize(out_dir: str) -> str:
@@ -344,7 +382,7 @@ def finalize(out_dir: str) -> str:
         files = sorted(glob.glob(os.path.join(out_dir, "polls_*.csv")))
         if not files:
             return ""
-        st = {"day": files[-1][-14:-4], "state": "killed", "picks": picks_of(files[-1:])}
+        st = {"day": files[-1][-14:-4], "state": "killed", "picks": picks_of(files[-1], os.path.join(out_dir, f"reads_{files[-1][-14:-4]}.csv"))}
     found = glob.glob(os.path.join(out_dir, f"*_{st['day']}.csv"))
     if not found:
         return ""
@@ -393,7 +431,8 @@ def main(argv=None) -> int:
             with open(gho, "a", encoding="utf-8") as f:
                 f.write(f"go={go}\n")
         return 0
-    return Screen(a.out, C.Http(), held=earlier_picks("picks")).run()
+    held, older = earlier_picks("picks", datetime.now(C.DHAKA).date().isoformat())
+    return Screen(a.out, C.Http(), held=held, older=older).run()
 
 
 if __name__ == "__main__":
