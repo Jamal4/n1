@@ -1,0 +1,69 @@
+name: depth01
+
+# The DSE order books (Bid/Offer depth) of every session, Sun-Thu, one request per 2 s. GitHub can start a schedule
+# hours late or drop it, so starts begin at 05:17 Dhaka and repeat to 14:47; "wait" reads DSE's holidays and hours,
+# sleeps to 10 minutes before the open and "collect" follows at once. The owner's order bot also starts this workflow
+# when its timer fires. Every run first presets the next session's date and hours in next_session.json (also two
+# evening runs daily). No session today: nothing is collected.
+on:
+  schedule:
+    - cron: "17,47 23 * * 0-3,6"
+    - cron: "7,27,47 0-8 * * 0-4"
+    - cron: "23 10,14 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: depth01
+  cancel-in-progress: false
+
+jobs:
+  wait:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    permissions:
+      contents: write
+    outputs:
+      go: ${{ steps.wait.outputs.go }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Preset the next session (date and hours, from DSE)
+        continue-on-error: true
+        run: |
+          python3 -u collector.py plan
+          git add next_session.json
+          git diff --cached --quiet && exit 0
+          git -c user.name=depth01 -c user.email=actions@github.com commit -qm "next session preset"
+          git pull -q --rebase && git push -q
+
+      - name: Wait for the session
+        id: wait
+        run: python3 -u collector.py wait
+
+  collect:
+    needs: wait
+    if: ${{ needs.wait.outputs.go == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Collect
+        timeout-minutes: 340
+        run: python3 -u collector.py run --out out
+
+      - name: Finalize (also after a failure)
+        id: fin
+        if: ${{ always() }}
+        run: python3 collector.py finalize --out out
+
+      - name: Upload the day
+        if: ${{ always() && steps.fin.outputs.name != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.fin.outputs.name }}
+          path: out/${{ steps.fin.outputs.name }}/
+          retention-days: 90
+          if-no-files-found: error

@@ -26,6 +26,8 @@ impersonation, no TLS tricks, no tight retry loops.
 
 Standard library only (Python 3.9+). Usage:
     python3 collector.py run --out out                 the daily job
+    python3 collector.py plan                          write next_session.json (next trading date and hours)
+    python3 collector.py wait                          sleep to just before today's open (go=true|false)
     python3 collector.py run --out out --codes SPCL,GP one pass over those codes, no session gate (test run)
     python3 collector.py universe                      build and print the universe only (no depth calls)
     python3 collector.py finalize --out out            gzip + manifest (prints name=... for the workflow)
@@ -73,6 +75,9 @@ CLOSED_CONFIRM_S = 120                       # isOpen False must hold this long 
 CSV_COLS = ["session_date", "fetch_utc", "as_of", "phase", "trading_code", "side", "level", "price", "quantity",
             "orders"]
 WEEKEND = (4, 5)                             # Friday, Saturday (date.weekday())
+WAKE_S = 10 * 60                             # the collect job starts this long before the open
+MAX_WAIT_S = 340 * 60                        # longest wait inside the wait job (below its timeout)
+NEXT_FILE = "next_session.json"              # the preset {date, open, close} of the next session, committed
 
 
 class StopDay(RuntimeError):
@@ -462,6 +467,86 @@ class Collector:
         self._write_status(state="skipped", stop_reason=why)
         return 0
 
+    def _session(self):
+        """(price list, DSE's session block): the block of the first EQ code that answers."""
+        prices = self.http.json(WWW + PRICES_PATH)
+        for code in sorted(eq_codes(rows_as_dicts(prices)))[:SESSION_PROBE_CODES]:
+            try:
+                ans = self.http.json(DEPTH_HOST + DEPTH_PATH.format(code=code))
+            except NotFound:
+                continue
+            session = ans.get("session") if isinstance(ans, dict) else None
+            return prices, session if isinstance(session, dict) else {}   # no usable block -> session_hours stops
+        raise StopDay(f"api/live/depth answered 404/400 for the first {SESSION_PROBE_CODES} EQ codes")
+
+    def plan(self, path: str = NEXT_FILE) -> dict:
+        """Preset the next session: today until its close, else the next day that is not a weekend or a DSE holiday.
+        Hours are DSE's current ones; the day's own are read again when a run collects."""
+        now = self.dhaka()
+        _, session = self._session()
+        op, cl = session_hours(session)
+        page = self.http.text(WWW + HOLIDAYS_PATH)
+        day = now.date()
+        if now >= now.replace(hour=cl[0], minute=cl[1], second=0, microsecond=0) or session.get("tradingDay") is False:
+            day += timedelta(days=1)
+        for _ in range(30):
+            try:
+                closed = holidays_from_page(page, day.year)
+            except ValueError as e:
+                self.log(f"WARNING holidays page not parsed ({e})")
+                closed = set()
+            if day.weekday() not in WEEKEND and day not in closed:
+                break
+            day += timedelta(days=1)
+        else:
+            raise StopDay("no trading day in the next 30 (holidays page)")
+        nxt = {"date": day.isoformat(), "open": "%02d:%02d" % op, "close": "%02d:%02d" % cl}
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(nxt) + "\n")
+        self.log(f"next session preset: {nxt['date']} {nxt['open']}-{nxt['close']} Dhaka")
+        return nxt
+
+    def wait(self, path: str = NEXT_FILE) -> bool:
+        """Sleep to WAKE_S before today's open: GitHub starts schedules late, so the runs start hours early and wait
+        here. False: no session today (holiday, over) or the open is further than one job can wait. Anything not read
+        -> True: the collect job has its own back-off and gates."""
+        start = self.dhaka()
+        try:
+            with open(path, encoding="utf-8") as f:
+                preset = str(json.load(f)["date"])
+        except (OSError, ValueError, KeyError, TypeError):
+            preset = ""
+        if preset > start.date().isoformat():       # a missing or old preset never skips: DSE is asked below
+            self.log(f"not due: next session preset {preset}")
+            return False
+        if start.weekday() in WEEKEND:
+            self.log("Friday/Saturday")
+            return False
+        try:
+            try:
+                if start.date() in holidays_from_page(self.http.text(WWW + HOLIDAYS_PATH), start.year):
+                    self.log("DSE holiday (dse.com.bd/holidays)")
+                    return False
+            except ValueError as e:
+                self.log(f"WARNING holidays page not parsed ({e})")
+            _, session = self._session()
+            if session.get("tradingDay") is False:
+                self.log("DSE session JSON: not a trading day")
+                return False
+            op, cl = session_hours(session)
+        except Exception as e:  # noqa: BLE001 - let the collect job try
+            self.log(f"session not read ({type(e).__name__}: {e}): collecting")
+            return True
+        if self.dhaka() >= start.replace(hour=cl[0], minute=cl[1], second=0, microsecond=0):
+            self.log("after DSE's close")
+            return False
+        wake = start.replace(hour=op[0], minute=op[1], second=0, microsecond=0) - timedelta(seconds=WAKE_S)
+        if (wake - self.dhaka()).total_seconds() > MAX_WAIT_S:
+            self.log("the open is too far away: a later start waits")
+            return False
+        self._sleep_until(wake)
+        return True
+
     def _run(self, codes, start: datetime, day: str) -> int:
         if codes:                                   # test run: one pass, no gate
             return self._collect(codes, day, test=True, close_at=None, open_at=None)
@@ -473,18 +558,7 @@ class Collector:
                 return self._exit("DSE holiday (dse.com.bd/holidays)")
         except ValueError as e:                     # page read but not parsable: the session JSON still gates
             self.log(f"WARNING holidays page not parsed ({e}); relying on the session JSON")
-        prices = self.http.json(WWW + PRICES_PATH)
-        session = None
-        for code in sorted(eq_codes(rows_as_dicts(prices)))[:SESSION_PROBE_CODES]:   # session block: first answer
-            try:
-                ans = self.http.json(DEPTH_HOST + DEPTH_PATH.format(code=code))
-                session = ans.get("session") if isinstance(ans, dict) else None
-                session = session if isinstance(session, dict) else {}   # no usable block -> session_hours stops
-                break
-            except NotFound:
-                continue
-        if session is None:
-            raise StopDay(f"api/live/depth answered 404/400 for the first {SESSION_PROBE_CODES} EQ codes")
+        prices, session = self._session()
         if session.get("tradingDay") is False:
             return self._exit("DSE session JSON: not a trading day")
         op, cl = session_hours(session)             # hours only from DSE, never built in
@@ -640,7 +714,7 @@ def universe_check(http: Http, now: datetime, log=print) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("cmd", choices=("run", "universe", "finalize"), nargs="?", default="run")
+    ap.add_argument("cmd", choices=("run", "plan", "wait", "universe", "finalize"), nargs="?", default="run")
     ap.add_argument("--out", default="out")
     ap.add_argument("--codes", default="", help="comma list: one pass over these codes, no session gate")
     a = ap.parse_args(argv)
@@ -653,6 +727,17 @@ def main(argv=None) -> int:
                 f.write(f"name={name}\n")
         return 0
     http = Http()
+    if a.cmd == "plan":
+        Collector(a.out, http).plan()
+        return 0
+    if a.cmd == "wait":
+        go = "true" if Collector(a.out, http).wait() else "false"
+        print(f"go={go}")
+        gho = os.environ.get("GITHUB_OUTPUT")
+        if gho:
+            with open(gho, "a", encoding="utf-8") as f:
+                f.write(f"go={go}\n")
+        return 0
     if a.cmd == "universe":
         try:
             return universe_check(http, datetime.now(timezone.utc).astimezone(DHAKA))
