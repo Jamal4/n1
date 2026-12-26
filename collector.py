@@ -492,9 +492,8 @@ class Collector:
         for _ in range(30):
             try:
                 closed = holidays_from_page(page, day.year)
-            except ValueError as e:
-                self.log(f"WARNING holidays page not parsed ({e})")
-                closed = set()
+            except ValueError as e:     # never publish a date nobody checked: wait() asks DSE when the preset is old
+                raise StopDay(f"holidays page not parsed for {day.year}: {e}") from None
             if day.weekday() not in WEEKEND and day not in closed:
                 break
             day += timedelta(days=1)
